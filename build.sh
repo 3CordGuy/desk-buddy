@@ -21,7 +21,16 @@ VERSION="$(tr -d '[:space:]' < VERSION)"
 BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD" "$APP/Contents/Info.plist"
 cp Resources/* "$APP/Contents/Resources/"
-codesign --force --sign - "$APP" >/dev/null 2>&1
+# Sign with the local certificate if there is one (Tools/make-signing-cert.sh makes it): the app then has the
+# same identity at every build, so macOS remembers the permissions you gave it. Otherwise sign ad hoc.
+SIGNER="Desk Buddy Local Signing"
+SIGNED="ad hoc"
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGNER\"" \
+   && codesign --force --sign "$SIGNER" "$APP" >/dev/null 2>&1; then
+  SIGNED="$SIGNER"
+else
+  codesign --force --sign - "$APP" >/dev/null 2>&1
+fi
 
-echo "Built $APP ($VERSION, build $BUILD)"
+echo "Built $APP ($VERSION, build $BUILD, signed: $SIGNED)"
 echo "Run it with:  open \"$APP\""
