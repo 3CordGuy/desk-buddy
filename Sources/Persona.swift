@@ -7,6 +7,8 @@ enum Say: Hashable {
     case notice, moved, gone, cantReach
     case chute, noChute, stumble
     case caught, cling, slip
+    case ball, grapple
+    case hangOn, reply        // said only from the lines in Quips.swift
 }
 
 /// Who they are. Stick and Twig come from stickman-toybox.
@@ -31,6 +33,7 @@ struct Persona {
     let chute: Double        // chance he opens a parachute on a long fall
     let grip: CGFloat        // how many times his own weight his hands will hold before they slip
     let clingy: Double       // chance a free hand grabs a window's edge as he's carried slowly past it
+    let chatty: CGFloat      // how often he remarks on what's around him; 1 is about once every minute and a half
     let lines: [Say: [String]]
 }
 
@@ -38,8 +41,8 @@ let STICK = Persona(
     name: "Stick", ink: hex("15211f"), far: hex("4a625c"), tuft: false,
     pace: 52, climb: 34, maxGap: 80, maxUp: 30, maxDrop: 150,
     likes: ["wander": 1, "idle": 1.3, "sitEdge": 1.5, "sitFlat": 1.2, "peek": 1.4, "sleep": 1.2,
-            "wave": 0.8, "climb": 1, "jump": 0.35, "drop": 0.3, "down": 1.6, "monkey": 0.45],
-    flips: 0, lie: 1.35, reach: 85, catchBar: 0.45, agile: 0.8, softLand: 700, hardLand: 900, chute: 0.7, grip: 4.5, clingy: 0.75,
+            "wave": 0.8, "climb": 1, "jump": 0.35, "drop": 0.3, "down": 1.6, "monkey": 0.45, "ball": 0.7, "grapple": 0.6],
+    flips: 0, lie: 1.35, reach: 85, catchBar: 0.45, agile: 0.8, softLand: 700, hardLand: 900, chute: 0.7, grip: 4.5, clingy: 0.75, chatty: 0.85,
     lines: [
         .spawn: ["Oh. A desktop.", "Where am I?", "Right. Let’s get organised."],
         .idle: ["So many windows.", "Is that a spreadsheet?", "Someone should tidy this desktop.",
@@ -73,6 +76,8 @@ let STICK = Persona(
         .caught: ["Got it. Got it.", "Phew.", "That was deliberate."],
         .cling: ["Not letting go.", "I'll just hold this.", "Put me down HERE."],
         .slip: ["My fingers!", "Fine. FINE."],
+        .ball: ["A measured pass.", "Mind the windows.", "Keep it on the ground."],
+        .grapple: ["I brought a rope. Obviously.", "Safety line. Attached.", "Tested to twice my weight."],
         .stumble: ["Whoa— whoa—", "Steady…", "I meant that."],
     ])
 
@@ -80,8 +85,8 @@ let TWIG = Persona(
     name: "Twig", ink: hex("2a3c96"), far: hex("7583bd"), tuft: true,
     pace: 70, climb: 48, maxGap: 170, maxUp: 60, maxDrop: 700,
     likes: ["wander": 1, "idle": 0.5, "sitEdge": 0.6, "sitFlat": 0.5, "peek": 0.6, "sleep": 0.6,
-            "wave": 1.3, "climb": 1.5, "jump": 1.8, "drop": 1.4, "down": 0.35, "monkey": 1.6],
-    flips: 0.45, lie: 0.6, reach: 140, catchBar: 0.85, agile: 1.4, softLand: 800, hardLand: 1120, chute: 0.3, grip: 7, clingy: 0.35,
+            "wave": 1.3, "climb": 1.5, "jump": 1.8, "drop": 1.4, "down": 0.35, "monkey": 1.6, "ball": 1.8, "grapple": 1.5],
+    flips: 0.45, lie: 0.6, reach: 140, catchBar: 0.85, agile: 1.4, softLand: 800, hardLand: 1120, chute: 0.3, grip: 7, clingy: 0.35, chatty: 1.25,
     lines: [
         .spawn: ["WHEEE!", "New place! Hi!", "Ooh, windows to climb!"],
         .idle: ["Bored! Bored bored bored.", "Which window’s tallest?", "Race you to the top!",
@@ -114,5 +119,7 @@ let TWIG = Persona(
         .caught: ["Caught it!", "Ha! Did you see that?", "One hand!"],
         .cling: ["Mine!", "Tug of war!"],
         .slip: ["Again!", "Whoops!"],
+        .ball: ["GOAL!", "Mine! Mine!", "Top corner!", "Fetch!"],
+        .grapple: ["Grappling hook!", "Going UP!", "Yee-haw!"],
         .stumble: ["Nailed it!", "Whoa whoa whoa!", "Totally on purpose!"],
     ])

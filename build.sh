@@ -16,8 +16,12 @@ done
 lipo -create "$TMP/DeskBuddy-arm64" "$TMP/DeskBuddy-x86_64" -output "$APP/Contents/MacOS/DeskBuddy"
 
 cp Info.plist "$APP/Contents/Info.plist"
+# the version comes from the VERSION file; the build number is the number of commits, when this is a git checkout
+VERSION="$(tr -d '[:space:]' < VERSION)"
+BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD" "$APP/Contents/Info.plist"
 cp Resources/* "$APP/Contents/Resources/"
 codesign --force --sign - "$APP" >/dev/null 2>&1
 
-echo "Built $APP"
+echo "Built $APP ($VERSION, build $BUILD)"
 echo "Run it with:  open \"$APP\""

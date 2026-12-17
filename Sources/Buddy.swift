@@ -1,6 +1,6 @@
 import AppKit
 
-enum Mode { case stand, walk, crouch, land, sitEdge, sitFlat, sleep, wave, peek, climb, pullUp, lowerDown, hang, leap, air, held, stumble, tumble, getUp }
+enum Mode { case stand, walk, crouch, land, sitEdge, sitFlat, sleep, wave, peek, climb, pullUp, lowerDown, hang, leap, air, held, stumble, tumble, getUp, kick, grapple, rope }
 enum LeapEnd { case ledge, wall(CGFloat), bar }
 
 /// One thing he means to do. A plan is a short list of these.
@@ -18,19 +18,22 @@ enum Step {
     case dangle(CGFloat)                // just hang there a moment
     case swingOnto(CGFloat)             // round the corner onto the window's side, and climb
     case holdOn                         // clinging to a window's side he caught: wait till he's off it
+    case kick(CGFloat)                  // the ball, this way
+    case grapple(Int, P, Int)           // throw a hook up to a window's edge and climb the rope: window, spot relative to it, 0 top / 1 bottom edge
     case jump(Int, P)                   // window, landing spot relative to that window
     case hop(CGFloat)                   // off the edge, this way
 }
 
 /// On the ground (and riding whatever it is on).
-private let groundModes: Set<Mode> = [.stand, .walk, .crouch, .land, .sitEdge, .sitFlat, .sleep, .wave, .peek, .stumble, .tumble, .getUp]
+private let groundModes: Set<Mode> = [.stand, .walk, .crouch, .land, .sitEdge, .sitFlat, .sleep, .wave, .peek, .stumble, .tumble, .getUp, .kick]
 /// Modes in which he gets on with his plan.
-private let planModes: Set<Mode> = [.stand, .walk, .crouch, .sitEdge, .sitFlat, .sleep, .wave, .peek, .climb, .pullUp, .lowerDown, .hang, .leap]
+private let planModes: Set<Mode> = [.stand, .walk, .crouch, .sitEdge, .sitFlat, .sleep, .wave, .peek, .climb, .pullUp, .lowerDown, .hang, .leap, .kick, .grapple, .rope]
 /// While hanging, his feet are this far below his hands.
 private let hangDrop: CGFloat = 48.5
 
 @MainActor
-final class Buddy {
+final class Buddy: Sprite {
+    var spriteName: String { p.name }
     static var font = NSFont.systemFont(ofSize: 12)
     static var speech = true
 
@@ -58,6 +61,14 @@ final class Buddy {
     var from: Skel?, blendT: CGFloat = 0, blendDur: CGFloat = 0.15
     var bubble: (text: String, size: CGSize, age: CGFloat, dur: CGFloat)?
     var lastSay: CGFloat = -100
+    // remarks on what's around him
+    weak var friend: Buddy?                 // the other one, if he's out
+    var topic: Int?                         // the window a remark is about, when it isn't the one he's on
+    var nextRemark: CGFloat = rnd(20, 50)   // when he'll next say something unprompted
+    var unprompted = false, remarked = false    // his bubble is an unprompted remark; one has just finished, so the other may answer
+    var thrownCount = 0, remarks = 0
+    var said: [String] = []                 // for tests
+    static let started = Date()
     var mouse = P.zero
 
     // something on screen that just changed, and caught his eye
@@ -83,6 +94,14 @@ final class Buddy {
     var pauseThen: CGFloat = 1          // which way he climbs after pausing on a wall
     var handHold: (i: Int, owner: Int, rel: P, kind: Int, out: CGFloat)?    // kind 0: bottom edge, 1: side, 2: top
     var catches = 0, handGrabs = 0, handSlips = 0       // for tests
+    // the ball
+    var kickDir: CGFloat = 1, kicked = false, lastKick: CGFloat = -100, ballHitAt: CGFloat = -10
+    var kicks = 0, headers = 0, knocks = 0              // for tests
+    // the grappling hook: where it is now (nil when it's put away), and the rope he's on
+    var hookAt: P?
+    var hookOwner = 0, hookRel = P.zero, hookKind = 0, hookFrom = P.zero, hookT: CGFloat = 0.4, hookArc: CGFloat = 30
+    var ropeLen: CGFloat = 0, ropeA: CGFloat = 0, ropeW: CGFloat = 0, ropeFloor: CGFloat = 0
+    var lastGrapple: CGFloat = -100, grapples = 0
     var landDeep: CGFloat = 0.8, landFor: CGFloat = 0.16
     // the parachute
     var chuteOn = false, chuteAsked = false
@@ -113,6 +132,9 @@ final class Buddy {
         case .stumble: stumble(dt)
         case .tumble: tumble(dt)
         case .getUp: if modeT >= 1 { setMode(.stand, blend: 0.12) }
+        case .kick: kicking()
+        case .grapple: grappling()
+        case .rope: roping(dt)
         default: break
         }
         if !chuteOn && chute > 0 {          // landed: the canopy sinks and fades
@@ -134,19 +156,35 @@ final class Buddy {
             if blendT >= blendDur { from = nil }
         }
         skel = t
-        if var b = bubble { b.age += dt; bubble = b.age > b.dur ? nil : b }
+        if var b = bubble {
+            b.age += dt
+            bubble = b.age > b.dur ? nil : b
+            if bubble == nil && unprompted { unprompted = false; remarked = true }
+        }
+        // now and then, when he's standing, sitting or dangling with nothing else going on, a remark about what's around him
+        if clock > nextRemark, bubble == nil, clock - lastSay > 15, support != nil, !world.talking {
+            var dangling = false
+            if mode == .hang, case .dangle? = plan.first { dangling = true }
+            if dangling || [.stand, .sitEdge, .sitFlat].contains(mode) {
+                nextRemark = clock + rnd(55, 125) / p.chatty
+                say(dangling ? .hangOn : .idle, 1, force: true)
+                unprompted = bubble != nil
+                if unprompted { remarks += 1 }
+            }
+        }
     }
 
     func setMode(_ m: Mode, blend: CGFloat = 0.15) {
         if blend > 0 { from = skel; blendT = 0; blendDur = blend } else { from = nil }
         if m != .air && m != .held && m != .tumble { doll = nil }
         if m != .air { chuteOn = false }
+        if m != .grapple && m != .rope { hookAt = nil }
         mode = m
         modeT = 0
     }
 
     /// Whether the physics is running: that wants every frame; walking and climbing get by on half.
-    var flying: Bool { (doll != nil && busy) || mode == .leap || mode == .stumble }
+    var flying: Bool { (doll != nil && busy) || mode == .leap || mode == .stumble || mode == .kick || mode == .grapple || mode == .rope }
 
     /// Changes whenever the drawing would, so a buddy who hasn't visibly moved isn't drawn again.
     func drawKey() -> [Int] {
@@ -157,7 +195,7 @@ final class Buddy {
         k.append(skel.mouth > 0.5 ? 1 : 0)
         k.append(Int((skel.look.x * 3).rounded())); k.append(Int((skel.look.y * 3).rounded()))
         // bubbles fading, the z's of sleep, stars round his head, the parachute: these move by themselves
-        if bubble != nil || mode == .sleep || mode == .tumble || chute > 0 { k.append(Int(clock * 120)) }
+        if bubble != nil || mode == .sleep || mode == .tumble || chute > 0 || hookAt != nil { k.append(Int(clock * 120)) }
         return k
     }
 
@@ -807,6 +845,7 @@ final class Buddy {
 
     func released(_ v: P) {
         var vv = v
+        if v.len > 300 { thrownCount += 1 }
         if vv.len > 2200 { vv = vv * (2200 / vv.len) }
         guard var d = doll else { launch(vv); return }
         // let go of while he has hold of a window: he stays on it
@@ -902,18 +941,218 @@ final class Buddy {
         stepT = 0
         if mode != .stand { setMode(.stand, blend: mode == .sleep ? 0.5 : 0.25) }
         let k: Say = c.old == nil ? .notice : (c.new == nil ? .gone : .moved)
-        say(k, 0.4, force: clock - lastSay > 12)
+        topic = c.id
+        say(k, 0.5, force: clock - lastSay > 12)
     }
 
     // MARK: - speech
 
     func say(_ k: Say, _ prob: Double = 1, force: Bool = false) {
         guard Buddy.speech, chance(prob), force || clock - lastSay > 20 else { return }
-        guard let text = p.lines[k]?.randomElement() else { return }
+        // most of the time, something about where he actually is: the app he's on, the hour, how many windows are open
+        var line: String?
+        let moments: [Say: Moment] = [.idle: .idle, .top: .arrive, .sit: .on, .notice: .opened, .gone: .closed, .moved: .moved,
+                                      .wake: .wake, .spawn: .spawn, .hangOn: .hang, .reply: .reply]
+        if let m = moments[k], chance(p.lines[k] == nil || k == .idle ? 1 : 0.7) {
+            let about = [.opened, .closed, .moved].contains(m) ? topic : nil
+            line = Quips.line(m, scene(about: about), voice: p.name == TWIG.name ? 1 : 0)
+        }
+        if line == nil {
+            // one of his stock lines for the moment, but not one he's used lately
+            let voice = p.name == TWIG.name ? 1 : 0
+            let pool = (p.lines[k] ?? []) + (Quips.book["say \(k)"]?[voice] ?? [])
+            let lately = said.suffix(14)
+            line = pool.filter { !lately.contains($0) }.randomElement() ?? (force ? pool.randomElement() : nil)
+        }
+        guard let text = line else { return }
+        if said.count > 60 { said.removeFirst(said.count - 60) }
+        unprompted = false
+        said.append(text)
         let size = (text as NSString).boundingRect(with: NSSize(width: 150, height: 400), options: [.usesLineFragmentOrigin],
                                                    attributes: [.font: Buddy.font]).size
         bubble = (text, size, 0, 2.2 + CGFloat(text.count) * 0.05)
         lastSay = clock
+    }
+
+    /// What he can see from where he is. `about` is the window a remark concerns, when it isn't the one he's on.
+    func scene(about: Int? = nil) -> Scene {
+        var s = Scene()
+        var counts: [String: Int] = [:]
+        for w in world.order { if let n = world.names[w] { counts[n, default: 0] += 1 } }
+        if let id = about ?? support, id >= 0, let raw = world.names[id] {
+            s.app = Quips.tidy(raw)
+            s.kind = Quips.kind(of: raw)
+            s.sameApp = counts[raw] ?? 0
+            s.width = world.rect(id)?.width ?? 0
+        }
+        s.onFloor = (support ?? 0) < 0
+        s.windows = world.order.count
+        s.apps = counts.count
+        if let best = counts.max(by: { $0.value < $1.value }), let n = Quips.tidy(best.key) { s.top = (n, best.value) }
+        if let fr = world.front, let raw = world.names[fr] { s.front = Quips.tidy(raw) }
+        s.screenWidth = world.area(at: pos).width
+        s.height = (world.floors.first { $0.minX <= pos.x && pos.x <= $0.maxX }?.maxY ?? pos.y) - pos.y
+        Quips.now(into: &s)
+        s.away = world.userIdle
+        s.battery = Quips.battery()
+        s.screens = world.screens.count
+        s.minutes = Int(Date().timeIntervalSince(Buddy.started) / 60)
+        if let o = friend { s.other = (o.p.name, o.mode == .sleep) }
+        s.ball = world.ball != nil
+        s.thrown = thrownCount
+        s.dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+        return s
+    }
+
+    // MARK: - the ball
+
+    private func ballAtFoot(_ ball: Ball, _ dir: CGFloat, slack: CGFloat) -> Bool {
+        !ball.held && abs(ball.pos.x - (pos.x + dir * 9)) < slack && abs(ball.pos.y + Ball.r - pos.y) < 7 && ball.vel.len < 70
+    }
+
+    private func kicking() {
+        if !kicked && modeT >= 0.2 {
+            kicked = true
+            if let ball = world.ball, ballAtFoot(ball, kickDir, slack: 20) {
+                let power = 0.75 + 0.3 * p.agile
+                ball.kick(P(x: kickDir * rnd(230, 380) * power, y: -rnd(240, 430) * power))
+                kicks += 1
+                lastKick = clock
+                energy = max(0, energy - 0.01)
+                say(.ball, 0.45)
+            }
+        }
+        if modeT >= 0.46 { setMode(.stand, blend: 0.15) }
+    }
+
+    /// The ball has come his way. He heads it if he can; otherwise it bounces off him, and a hard one knocks him staggering.
+    func meet(_ ball: Ball) {
+        guard clock - ballHitAt > 0.3, mode != .held, mode != .rope else { return }
+        let speed = ball.vel.len
+        guard speed > 130 else { return }
+        var near = skel.head, best = (ball.pos - skel.head).len - Dim.headR, head = true
+        for (a, b) in skel.segments {
+            let ab = b - a
+            let t = clamp(((ball.pos.x - a.x) * ab.x + (ball.pos.y - a.y) * ab.y) / max(ab.x * ab.x + ab.y * ab.y, 0.01), 0, 1)
+            let q = a + ab * t
+            let d = (ball.pos - q).len - 1.5
+            if d < best { best = d; near = q; head = false }
+        }
+        guard best < Ball.r + 1 else { return }
+        ballHitAt = clock
+        let onFeet = [.stand, .walk, .wave, .peek, .land].contains(mode) && support != nil
+        if head && onFeet && ball.vel.y > -60 && speed < 900 && chance(0.45 + 0.25 * Double(p.agile)) {
+            ball.kick(P(x: f * rnd(40, 170) + ball.vel.x * 0.2, y: -rnd(380, 520)))
+            headers += 1
+            lastKick = clock
+            say(.ball, 0.35)
+            return
+        }
+        var n = ball.pos - near
+        n = n.len > 0.01 ? n.unit : P(x: 0, y: -1)
+        let vn = ball.vel.x * n.x + ball.vel.y * n.y
+        let incoming = ball.vel
+        if vn < 0 { ball.kick((ball.vel - n * (1.55 * vn)) * 0.8) }
+        if onFeet && (abs(incoming.x) > 420 || speed > 900) {       // a hard one from the side
+            plan.removeAll()
+            vel = P(x: (incoming.x >= 0 ? 1 : -1) * rnd(110, 190), y: 0)
+            knocks += 1
+            setMode(.stumble, blend: 0.08)
+            say(.poke, 0.6)
+        } else if mode == .sleep && speed > 250 {
+            plan.removeAll()
+            setMode(.stand, blend: 0.3)
+            say(.wake, 0.8, force: true)
+        }
+    }
+
+    // MARK: - the grappling hook
+
+    /// Where the hook is caught: on a window's top or bottom edge, as long as that's still there.
+    private func anchor() -> P? {
+        guard let o = world.origin(of: hookOwner) else { return nil }
+        let a = o + hookRel
+        let there = hookKind == 0 ? world.ledge(owner: hookOwner, x: a.x, y: a.y, slack: 4) != nil
+                                  : world.bar(owner: hookOwner, x: a.x, y: a.y, slack: 4) != nil
+        return there ? a : nil
+    }
+
+    /// Twirl it, throw it, give it a tug; then onto the rope.
+    private func grappling() {
+        guard let a = anchor() else {
+            hookAt = nil
+            setMode(.stand, blend: 0.2)
+            say(.blocked, 0.5)
+            return
+        }
+        let wind: CGFloat = 0.6
+        let hand = skel.hand[0]
+        if modeT < wind {
+            let turn = modeT * 24
+            hookAt = hand + P(x: cos(turn) * 8, y: sin(turn) * 8)
+            hookFrom = hand
+        } else if modeT < wind + hookT {
+            let u = (modeT - wind) / hookT
+            hookAt = lerp(hookFrom, a, u) + P(x: 0, y: -sin(.pi * u) * hookArc)
+        } else if modeT < wind + hookT + 0.3 {
+            hookAt = a
+        } else {
+            let d = hand - a
+            ropeLen = max(d.len, 12)
+            ropeA = atan2(d.x, d.y)
+            ropeW = 0
+            ropeFloor = pos.y
+            support = nil
+            hookAt = a
+            let keep = a
+            setMode(.rope, blend: 0.25)
+            hookAt = keep
+        }
+    }
+
+    /// On the rope: he swings under the hook like a pendulum, and climbs hand over hand.
+    private func roping(_ dt: CGFloat) {
+        guard let a = anchor() else {           // the window's gone, or been covered: down he comes
+            let v = P(x: ropeW * ropeLen * cos(ropeA), y: 0)
+            plan.removeAll()
+            launch(v)
+            catchy = true
+            say(.fall, 0.6)
+            return
+        }
+        hookAt = a
+        ropeW += (-(1500 / max(ropeLen, 24)) * sin(ropeA) - 1.3 * ropeW) * dt
+        ropeA += ropeW * dt
+        if modeT > 0.35 {
+            let speed = p.climb * 1.5
+            ropeLen -= speed * dt
+            phase += speed * dt / 5
+            energy = max(0, energy - 0.02 * dt)
+        }
+        let u = P(x: sin(ropeA), y: cos(ropeA))
+        let hands = a + u * ropeLen
+        pos = hands + u * (9 + Dim.torso + Dim.hipH)
+        vel = .zero
+        guard ropeLen <= 6 else { return }
+        // at the top
+        if hookKind == 0, let L = world.ledge(owner: hookOwner, x: a.x, y: a.y, slack: 4) {
+            let out: CGFloat = a.x - World.inset >= L.x0 ? 1 : -1
+            support = L.owner
+            supportOrigin = world.origin(of: L.owner)
+            pullOwner = L.owner
+            cornerRel = hookRel
+            wallOut = out
+            f = -out
+            pos = P(x: a.x + out * 6, y: L.y + 20 + Dim.hipH)
+            setMode(.pullUp, blend: 0.3)
+        } else if hookKind == 1, let B = world.bar(owner: hookOwner, x: a.x, y: a.y, slack: 4) {
+            pos = P(x: a.x, y: B.y)
+            support = B.owner
+            supportOrigin = world.origin(of: B.owner)
+            setMode(.hang, blend: 0.25)
+        } else {
+            fall(covered: false)
+        }
     }
 
     // MARK: - deciding
@@ -972,6 +1211,35 @@ final class Buddy {
 
         case .holdOn:
             return groundModes.contains(mode)
+
+        case .kick(let dir):
+            if stage == 0 {
+                guard mode == .stand, let ball = world.ball, ballAtFoot(ball, dir, slack: 16) else { return true }
+                stage = 1
+                f = dir
+                kickDir = dir
+                kicked = false
+                setMode(.kick, blend: 0.12)
+                return false
+            }
+            return mode != .kick
+
+        case .grapple(let owner, let rel, let kind):
+            if stage == 0 {
+                stage = 1
+                hookOwner = owner; hookRel = rel; hookKind = kind
+                guard mode == .stand, let a = anchor() else { return true }
+                f = a.x >= pos.x ? 1 : -1
+                let dist = (a - (pos + P(x: 0, y: -40))).len
+                hookT = clamp(dist / 800, 0.25, 0.6)
+                hookArc = dist * 0.12
+                lastGrapple = clock
+                grapples += 1
+                setMode(.grapple, blend: 0.2)
+                say(.grapple, 0.5)
+                return false
+            }
+            return groundModes.contains(mode) || mode == .hang
 
         case .climbUp(let owner, let out, let wx):
             if stage == 0 {
@@ -1201,6 +1469,38 @@ final class Buddy {
             add((tired ? 0.1 : 0.9) * keen(B.owner), "monkey", [.walkTo(x), .face(f), .grabBar(B.owner, P(x: x, y: B.y) - o)])
         }
 
+        // the ball, if it's lying on what he's standing on: go and kick it
+        if let ball = world.ball, !ball.held, ball.vel.len < 40, ball.support == L.owner, abs(ball.pos.y + Ball.r - L.y) < 3,
+           ball.pos.x > lo - 6, ball.pos.x < hi + 6 {
+            var dir: CGFloat = ball.pos.x < (lo + hi) / 2 ? 1 : -1      // toward where there's room
+            if chance(0.25) { dir = -dir }
+            let fresh: CGFloat = clock - lastKick < 15 ? 0.3 : 1
+            add((tired ? 0.3 : 2.4) * fresh, "ball", [.walkTo(clamp(ball.pos.x - dir * 9, lo, hi)), .face(dir), .kick(dir)])
+        }
+
+        // now and then, a grappling hook up to a window edge too high to reach any other way
+        if clock - lastGrapple > 45 && !tired {
+            var hooks: [(owner: Int, at: P, kind: Int)] = []
+            func consider(_ E: Ledge, _ kind: Int) {
+                let dy = pos.y - E.y
+                guard dy > (kind == 1 ? max(p.reach + 25, 110) : 110), dy < 640 else { return }
+                let a = max(E.x0 + 16, pos.x - dy * 0.4), b = min(E.x1 - 16, pos.x + dy * 0.4)
+                guard b > a else { return }
+                let at = P(x: rnd(a, b), y: E.y)
+                // not through another window's top on the way up
+                let mid = (at.x + pos.x) / 2
+                if world.ledges.contains(where: { !$0.floor && $0.y > E.y + 6 && $0.y < pos.y - 6 && $0.x0 < max(mid, at.x) && $0.x1 > min(mid, at.x) }) { return }
+                hooks.append((E.owner, at, kind))
+            }
+            for L2 in world.ledges where !L2.floor && L2.owner != L.owner { consider(L2, 0) }
+            for B in world.bars where B.owner != L.owner { consider(B, 1) }
+            if let h = hooks.first(where: { $0.owner == focus }) ?? hooks.randomElement(), let o = world.origin(of: h.owner) {
+                var steps: [Step] = [.grapple(h.owner, h.at - o, h.kind)]
+                if h.kind == 1 { steps.append(.dangle(rnd(1, 2.5))) }
+                add(0.6 * keen(h.owner), "grapple", steps)
+            }
+        }
+
         // the window that caught his eye, if there's no way up it: go over and have a look anyway
         if let fo = focus, let r = world.rect(fo), keenUps.isEmpty, !jumps.contains(where: { $0.owner == fo }),
            !grabs.contains(where: { $0.0.owner == fo }) {
@@ -1231,6 +1531,8 @@ final class Buddy {
                 plan = o.steps
                 // a breather after anything energetic: they're company, not a floor show
                 if ["climb", "jump", "monkey", "drop", "down", "approach"].contains(o.kind) { plan.append(.idle(rnd(3, 10))) }
+                if o.kind == "ball" { plan.append(.idle(rnd(1.5, 4))) }
+                if o.kind == "grapple", case .grapple(_, _, 0)? = o.steps.first { plan.append(.idle(rnd(3, 10))) }
                 lastKind = o.kind
                 if o.kind == "idle" || o.kind == "wander" { say(.idle, 0.05) }
                 if o.kind == "approach" { gaze = world.rect(focus ?? 0).map { P(x: $0.midX, y: $0.minY) }; say(.cantReach, 0.35) }
@@ -1247,6 +1549,37 @@ final class Buddy {
         let x = pos.x, y = pos.y, t = clock
         var s: Skel
         switch mode {
+        case .kick:                         // a step back with one leg, then through the ball
+            let u = min(1, modeT / 0.46)
+            let off: CGFloat = u < 0.42 ? lerp(2, -8, u / 0.42) : lerp(-8, 13, ease((u - 0.42) / 0.26))
+            let hip = P(x: x - f * 1.5, y: y - Dim.hipH + 1)
+            let neck = P(x: hip.x + f * (u > 0.42 ? -2 : 2), y: hip.y - Dim.torso)
+            let sh = lerp(neck, hip, 0.1)
+            s = rig(hip: hip, neck: neck, hands: [sh + P(x: -f * 7, y: 9), sh + P(x: f * 6, y: 8)],
+                    feet: [P(x: x + f * off, y: y - 2 - 5 * sin(.pi * u)), P(x: x - f * 3, y: y)], f: f)
+        case .grapple:                      // one arm up, twirling the hook; then both on the rope
+            s = standPose(crouch: 0)
+            let sh = s.shoulder
+            var reach = s.neck + P(x: f * 3, y: -13)
+            if modeT >= 0.6, let h = hookAt { reach = sh + (h - sh).unit * 15 }
+            let (e, h) = ik(sh, reach, Dim.upper, Dim.fore, f)
+            s.elbow[0] = e; s.hand[0] = h
+            if modeT >= 0.6 + hookT, let hk = hookAt {
+                let (e2, h2) = ik(sh, sh + (hk - sh).unit * 10, Dim.upper, Dim.fore, f)
+                s.elbow[1] = e2; s.hand[1] = h2
+            }
+        case .rope:                         // built hanging straight down from his hands, then swung to the rope's angle
+            let top = hookAt ?? P(x: x, y: y - 100)
+            let hands0 = top + P(x: sin(ropeA), y: cos(ropeA)) * ropeLen
+            var hands: [P] = [], feet: [P] = []
+            for k in 0..<2 {
+                let a = phase + CGFloat(k) * .pi
+                hands.append(hands0 + P(x: 0, y: 2 + sin(a) * 4))
+                feet.append(hands0 + P(x: k == 0 ? 1.5 : -1.5, y: 9 + Dim.torso + 15 + cos(a) * 2.5))
+            }
+            let neck = hands0 + P(x: -f * 2.5, y: 9)
+            let hip = neck + P(x: -f, y: Dim.torso)
+            s = rig(hip: hip, neck: neck, hands: hands, feet: feet, f: f, legBend: f).rotated(around: hands0, by: -ropeA)
         case .getUp:                        // onto hands and knees, then up
             let k = kneelPose()
             s = modeT < 0.45 ? k : blend(k, standPose(crouch: 0.3), ease((modeT - 0.45) / 0.5))
@@ -1344,6 +1677,10 @@ final class Buddy {
         if mode == .air { lk = chuteOn ? P(x: f * 0.3, y: 0.9) : (vel.len > 60 ? vel.unit : lk) }
         if mode == .getUp { lk = P(x: f * 0.5, y: 0.6) }
         if let g = gaze, [.stand, .walk].contains(mode) { lk = (g - skel.head).unit }
+        if let b = world.ball, b.moving, [.stand, .walk, .sitEdge, .sitFlat, .wave, .kick].contains(mode), (b.pos - skel.head).len < 380 {
+            lk = (b.pos - skel.head).unit       // can't take his eyes off it
+        }
+        if mode == .grapple || mode == .rope { lk = P(x: f * 0.2, y: -0.95) }
         s.look = lk
         switch mode {
         case .sleep: s.eyes = .shut
@@ -1435,6 +1772,10 @@ final class Buddy {
         if let b = bubbleRect() { r = r.union(b.insetBy(dx: -4, dy: -4)) }
         if mode == .sleep || mode == .tumble { r = r.union(CGRect(x: skel.head.x - 34, y: skel.head.y - 44, width: 68, height: 50)) }
         if chute > 0 { r = r.union(CGRect(x: canopy.x - 34, y: canopy.y - 8, width: 68, height: 34)) }
+        if let h = hookAt {
+            r = r.union(CGRect(x: h.x - 12, y: h.y - 12, width: 24, height: 24)).insetBy(dx: -14, dy: -14)
+            if mode == .rope { r.size.height += 60; r = r.insetBy(dx: -30, dy: 0) }       // the slack end, hanging below him
+        }
         return r
     }
 
@@ -1474,8 +1815,52 @@ final class Buddy {
         c.restoreGState()
     }
 
+    /// The rope, and the little grapnel on the end of it.
+    private func drawRope(_ c: CGContext) {
+        guard let h = hookAt, mode == .grapple || mode == .rope else { return }
+        let hand = skel.hand[0]
+        let rope = CGMutablePath()
+        var point = P(x: 0, y: -1)              // which way the hook is facing
+        if mode == .rope {
+            let u = (skel.hip - h).unit, n = P(x: -u.y, y: u.x)
+            rope.move(to: h)
+            rope.addLine(to: hand)
+            var end = skel.hip + u * 46 + n * (sin(clock * 3) * 3)      // the slack end, which lies on the ground till he's clear of it
+            if end.y > ropeFloor - 1 { end = P(x: end.x + (end.y - ropeFloor) * f * 0.6, y: ropeFloor - 1) }
+            rope.addQuadCurve(to: end, control: P(x: skel.hip.x + u.x * 20 + n.x * f * 5, y: min(skel.hip.y + u.y * 20 + n.y * f * 5, ropeFloor - 1)))
+        } else if modeT < 0.6 {
+            rope.move(to: hand + P(x: -f * 2, y: 16))       // the rest of it, coiled in his hand
+            rope.addQuadCurve(to: hand, control: hand + P(x: -f * 7, y: 8))
+            rope.addLine(to: h)
+            point = (h - hand).unit
+        } else {
+            let taut = modeT >= 0.6 + hookT
+            let mid = lerp(hand, h, 0.5) + P(x: 0, y: taut ? 0 : 12)
+            rope.move(to: hand)
+            rope.addQuadCurve(to: h, control: mid)
+            if !taut { point = (h - mid).unit }
+        }
+        c.saveGState()
+        c.setLineCap(.round); c.setLineJoin(.round)
+        for (w, col) in [(3.6, PAPER.copy(alpha: 0.8) ?? PAPER), (1.4, hex("a9793b"))] as [(CGFloat, CGColor)] {
+            c.setStrokeColor(col); c.setLineWidth(w); c.addPath(rope); c.strokePath()
+        }
+        let side = P(x: -point.y, y: point.x)
+        for (w, col) in [(3.8, PAPER.copy(alpha: 0.88) ?? PAPER), (1.7, p.ink)] as [(CGFloat, CGColor)] {
+            c.setStrokeColor(col); c.setLineWidth(w)
+            for k: CGFloat in [-1, 1] {             // two prongs, curving back
+                c.beginPath(); c.move(to: h)
+                c.addQuadCurve(to: h + side * (k * 5) - point * 4.5, control: h + side * (k * 5.5) + point * 1.5)
+                c.strokePath()
+            }
+            c.beginPath(); c.move(to: h + point * 1.5); c.addLine(to: h - point * 5); c.strokePath()
+        }
+        c.restoreGState()
+    }
+
     func draw(_ c: CGContext) {
         drawChute(c)
+        drawRope(c)
         drawSkel(skel, look, c)
         if mode == .sleep {
             for i in 0..<3 {

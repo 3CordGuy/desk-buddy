@@ -10,13 +10,13 @@ final class OverlayPanel: NSPanel {
 /// One buddy's drawing. Each has a small layer of his own that moves about with him, so a frame costs a
 /// few thousand pixels. (Redrawing one see-through layer the size of the screen cost a third of a CPU core.)
 @MainActor
-final class BuddyView: NSView {
-    unowned let buddy: Buddy
+final class SpriteView: NSView {
+    unowned let sprite: Sprite
     var originCG = P.zero               // this view's top left corner, in global coordinates
     var key: [Int] = []                 // what was last drawn
 
-    init(buddy: Buddy) {
-        self.buddy = buddy
+    init(sprite: Sprite) {
+        self.sprite = sprite
         super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
@@ -30,7 +30,7 @@ final class BuddyView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         c.translateBy(x: -originCG.x, y: -originCG.y)
-        buddy.draw(c)
+        sprite.draw(c)
     }
 }
 
@@ -38,7 +38,7 @@ final class BuddyView: NSView {
 final class OverlayView: NSView {
     unowned let director: Director
     var frameCG: CGRect
-    private var sprites: [ObjectIdentifier: BuddyView] = [:]
+    private var sprites: [ObjectIdentifier: SpriteView] = [:]
 
     init(director: Director, frameCG: CGRect) {
         self.director = director
@@ -76,12 +76,12 @@ final class OverlayView: NSView {
             layer.render(in: grey)
             guard let img = grey.makeImage() else { return nil }
             let cur = CGRect(x: v.originCG.x, y: v.originCG.y, width: v.frame.width, height: v.frame.height)
-            return (v.buddy.p.name, img, cur.contains(v.buddy.bounds()) && v.frame == local(cur), alpha)
+            return (v.sprite.spriteName, img, cur.contains(v.sprite.bounds()) && v.frame == local(cur), alpha)
         }
     }
 
     /// Move each buddy's layer to where he is now and redraw it.
-    func place(_ buddies: [Buddy]) {
+    func place(_ buddies: [Sprite]) {
         for (id, v) in sprites where !buddies.contains(where: { ObjectIdentifier($0) == id }) {
             v.removeFromSuperview()
             sprites[id] = nil
@@ -90,8 +90,8 @@ final class OverlayView: NSView {
             let id = ObjectIdentifier(b)
             let need = b.bounds().insetBy(dx: -8, dy: -8)
             guard need.intersects(frameCG) else { sprites[id]?.isHidden = true; continue }
-            let v: BuddyView
-            if let old = sprites[id] { v = old } else { v = BuddyView(buddy: b); addSubview(v); sprites[id] = v }
+            let v: SpriteView
+            if let old = sprites[id] { v = old } else { v = SpriteView(sprite: b); addSubview(v); sprites[id] = v }
             // Leave the layer where it is while he's still inside it, and keep its size unless it's too small
             // or far too big: then nothing is moved or reallocated, and a buddy who hasn't changed isn't redrawn.
             var w = v.frame.width, h = v.frame.height
@@ -126,6 +126,7 @@ final class Director: NSObject {
     var lastRefresh: CFTimeInterval = 0, lastChange: CFTimeInterval = 0, lastScan: CFTimeInterval = 0, lastShot: CFTimeInterval = 0
     var lastMouse = P.zero, mouseMoved: CFTimeInterval = 0
     var drag: (b: Buddy, start: P, moved: Bool)?
+    var ballDrag = false
     var hist: [(t: CFTimeInterval, p: P)] = []
     var statusItem: NSStatusItem?
     var paused = false
@@ -141,6 +142,7 @@ final class Director: NSObject {
         add(STICK, delay: 0)
         add(TWIG, delay: 0.9)
         buildMenu()
+        if debugDir != nil && ProcessInfo.processInfo.environment["DESKBUDDY_BALL"] != nil { toggleBall(nil) }      // for checking the ball without the menu
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         setRate(60)
@@ -173,6 +175,7 @@ final class Director: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.buddies.append(b)
+            self.introduce()
             b.say(.spawn, 0.8, force: true)
             self.setRate(60)
         }
@@ -209,7 +212,9 @@ final class Director: NSObject {
         for b in buddies where world.screens.allSatisfy({ !$0.contains(b.pos) }) { b.respawn() }
     }
 
-    private func redrawAll() { for o in overlays { o.view.place(buddies) } }
+    /// Everything drawn on the overlay: the ball behind them.
+    private var sprites: [Sprite] { (world.ball.map { [$0 as Sprite] } ?? []) + buddies }
+    private func redrawAll() { for o in overlays { o.view.place(sprites) } }
 
     // MARK: the loop
 
@@ -234,6 +239,8 @@ final class Director: NSObject {
             lastScan = now
             if scanner.log == nil, let dir = debugDir { scanner.log = URL(fileURLWithPath: dir).appendingPathComponent("scan.log") }
             scanner.tick(world: world, near: buddies.map(\.pos))
+            // how long since the mouse or keyboard was touched: a number of seconds, nothing about what was typed
+            world.userIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
         }
 
         let m = world.cg(NSEvent.mouseLocation)
@@ -243,22 +250,31 @@ final class Director: NSObject {
             hist.append((now, m))
             hist.removeAll { now - $0.t > 0.1 }
         }
+        if let ball = world.ball {
+            if ballDrag {
+                ball.pos = m
+                hist.append((now, m))
+                hist.removeAll { now - $0.t > 0.1 }
+            }
+            ball.update(dt)
+        }
         for b in buddies { b.update(dt, mouse: m) }
+        if let ball = world.ball, ball.moving { for b in buddies { b.meet(ball) } }
         socialise()
         if debugDir != nil && now - lastShot >= 2 { lastShot = now; snapshot() }
 
         // only catch the mouse when it's over one of them
-        let over = drag != nil || buddies.contains { $0.hit(m) }
+        let over = drag != nil || ballDrag || buddies.contains { $0.hit(m) } || (world.ball?.hit(m) ?? false)
         for o in overlays {
-            let want = over && (drag != nil || o.view.frameCG.contains(m))
+            let want = over && (drag != nil || ballDrag || o.view.frameCG.contains(m))
             if o.panel.ignoresMouseEvents == want { o.panel.ignoresMouseEvents = !want }
         }
 
-        for o in overlays { o.view.place(buddies) }
+        for o in overlays { o.view.place(sprites) }
 
         let pointerNear = now - mouseMoved < 2 && buddies.contains { ($0.pos - m).len < 200 }
-        if buddies.isEmpty { setRate(2) }
-        else if drag != nil || buddies.contains(where: { $0.flying }) { setRate(60) }           // physics
+        if buddies.isEmpty && !(world.ball?.moving ?? false) && !ballDrag { setRate(2) }
+        else if drag != nil || ballDrag || (world.ball?.moving ?? false) || buddies.contains(where: { $0.flying }) { setRate(60) }   // physics
         else if pointerNear || buddies.contains(where: { $0.busy }) { setRate(30) }              // walking, climbing
         else { setRate(buddies.allSatisfy { $0.mode == .sleep || $0.mode == .tumble } ? 6 : 12) } // standing, sitting, asleep
     }
@@ -283,6 +299,7 @@ final class Director: NSObject {
         for w in world.walls { c.setStrokeColor(hex(w.inner ? "8fb0f0" : "3f6fd0")); c.setLineWidth(2); c.strokeLineSegments(between: [P(x: w.x, y: w.y0), P(x: w.x, y: w.y1)]) }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: true)
+        world.ball?.draw(c)
         for b in buddies { b.draw(c) }
         NSGraphicsContext.restoreGraphicsState()
         guard let img = c.makeImage() else { return }
@@ -308,9 +325,24 @@ final class Director: NSObject {
         fflush(stdout)
     }
 
+    /// Each knows who the other is, so they can talk about him.
+    private func introduce() {
+        for b in buddies { b.friend = buddies.first { $0 !== b } }
+    }
+
     private func socialise() {
-        guard buddies.count == 2 else { return }
+        world.talking = buddies.contains { $0.bubble != nil }
+        guard buddies.count == 2 else { buddies.first?.remarked = false; return }
         let a = buddies[0], b = buddies[1]
+        // one of them has just passed a remark: if the other is close by with nothing to do, he may answer it
+        for (x, y) in [(a, b), (b, a)] where x.remarked {
+            x.remarked = false
+            if y.bubble == nil, [.stand, .sitEdge, .sitFlat].contains(y.mode), (x.pos - y.pos).len < 420, chance(0.4) {
+                if y.mode == .stand { y.f = x.pos.x > y.pos.x ? 1 : -1 }
+                y.say(.reply, 1, force: true)
+                world.talking = true
+            }
+        }
         guard a.isIdle, b.isIdle, a.support == b.support, abs(a.pos.x - b.pos.x) < 120, chance(0.004) else { return }
         let (talker, other) = chance(0.5) ? (a, b) : (b, a)
         talker.f = other.pos.x > talker.pos.x ? 1 : -1
@@ -323,6 +355,13 @@ final class Director: NSObject {
     func mouseDown() {
         let m = world.cg(NSEvent.mouseLocation)
         if let b = buddies.last(where: { $0.hit(m) }) { drag = (b, m, false) }
+        else if let ball = world.ball, ball.hit(m) {
+            ballDrag = true
+            ball.held = true
+            ball.vel = .zero
+            hist = [(CACurrentMediaTime(), m)]
+            setRate(60)
+        }
     }
 
     func mouseDragged() {
@@ -337,6 +376,16 @@ final class Director: NSObject {
     }
 
     func mouseUp() {
+        if ballDrag, let ball = world.ball {
+            ballDrag = false
+            ball.held = false
+            var v = P.zero
+            if let a = hist.first, let b = hist.last, b.t - a.t > 0.01 { v = (b.p - a.p) * CGFloat(1 / (b.t - a.t)) }
+            if v.len > 2200 { v = v * (2200 / v.len) }
+            ball.kick(v)
+            return
+        }
+        ballDrag = false
         guard let d = drag else { return }
         drag = nil
         guard d.moved else { d.b.poke(); return }
@@ -365,6 +414,7 @@ final class Director: NSObject {
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Drop Them by the Pointer", action: #selector(callOver), keyEquivalent: "d").target = self
+        menu.addItem(withTitle: "Drop a Ball", action: #selector(toggleBall(_:)), keyEquivalent: "b").target = self
         menu.addItem(withTitle: "Climb Inside Windows", action: #selector(toggleInside(_:)), keyEquivalent: "").target = self
         let note = NSMenuItem(title: "", action: nil, keyEquivalent: "")     // what it has found, filled in when the menu opens
         note.tag = 77
@@ -374,6 +424,11 @@ final class Director: NSObject {
         menu.addItem(withTitle: "Speech Bubbles", action: #selector(toggleSpeech(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Pause", action: #selector(togglePause(_:)), keyEquivalent: "p").target = self
         menu.addItem(.separator())
+        if let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let about = NSMenuItem(title: "Desk Buddy \(v)", action: nil, keyEquivalent: "")      // which build this is
+            about.isEnabled = false
+            menu.addItem(about)
+        }
         menu.addItem(withTitle: "Quit Desk Buddy", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
         statusItem = item
@@ -388,6 +443,22 @@ final class Director: NSObject {
         } else {
             add(persona, delay: 0)
         }
+    }
+
+    /// A ball for them to play with, dropped in at the pointer; or take it away again.
+    @objc func toggleBall(_ sender: Any?) {
+        if world.ball != nil {
+            world.ball = nil
+            ballDrag = false
+        } else {
+            let m = world.cg(NSEvent.mouseLocation)
+            let sc = world.area(at: m)
+            let ball = Ball(world: world, at: P(x: clamp(m.x, sc.minX + 40, sc.maxX - 40), y: max(sc.minY + 60, m.y + 40)))
+            ball.kick(P(x: rnd(-90, 90), y: -60))
+            world.ball = ball
+        }
+        redrawAll()
+        setRate(60)
     }
 
     @objc private func callOver() {
@@ -438,6 +509,7 @@ extension Director: NSMenuDelegate {
                 mi.state = inside && UIScanner.trusted ? .on : (inside ? .mixed : .off)
                 mi.title = inside && !UIScanner.trusted ? "Climb Inside Windows (needs Accessibility…)" : "Climb Inside Windows"
             case #selector(togglePause(_:)): mi.state = paused ? .on : .off
+            case #selector(toggleBall(_:)): mi.title = world.ball == nil ? "Drop a Ball" : "Take the Ball Away"
             default:
                 if mi.tag == 77 {
                     mi.isHidden = !(inside && UIScanner.trusted)

@@ -48,6 +48,14 @@ final class World {
     private(set) var front: Int?
     /// Seconds between the last two refreshes: how long a window had to move as far as it did.
     var span: CGFloat = 1.0 / 30
+    /// Which app each window belongs to, by window number. The app's name is all that is read: never a window's title or what is in it.
+    /// Names of windows that have closed are kept a while, so they can remark on what just went.
+    private(set) var names: [Int: String] = [:]
+    /// Seconds since the mouse or keyboard was last touched, and whether one of them is talking (so they don't talk over each other).
+    var userIdle: Double = 0
+    var talking = false
+    /// The ball, if there is one out.
+    var ball: Ball?
     private var built = false
 
     private(set) var ledges: [Ledge] = []
@@ -80,6 +88,7 @@ final class World {
         // Ordinary app windows, front to back.
         var wins: [(Int, CGRect)] = []
         var ps: [Int: pid_t] = [:]
+        var ns: [Int: String] = [:]
         for w in list {
             guard (w[kCGWindowLayer as String] as? Int) == 0,
                   let pid = w[kCGWindowOwnerPID as String] as? Int, pid != me,
@@ -90,13 +99,16 @@ final class World {
             if r.width < 140 || r.height < 70 { continue }
             wins.append((id, r))
             ps[id] = pid_t(pid)
+            if let n = w[kCGWindowOwnerName as String] as? String { ns[id] = n }
         }
         pids = ps
+        if names.count > 300 { names = ns } else { names.merge(ns) { _, new in new } }
         build(wins)
     }
 
     /// For tests: a made-up desktop.
-    func fake(screens: [CGRect], floors: [CGRect], wins: [(Int, CGRect)], ui: [Int: UIEdges] = [:]) {
+    func fake(screens: [CGRect], floors: [CGRect], wins: [(Int, CGRect)], ui: [Int: UIEdges] = [:], names: [Int: String] = [:]) {
+        self.names.merge(names) { _, new in new }
         self.screens = screens
         self.floors = floors
         self.ui = ui

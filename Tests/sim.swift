@@ -16,6 +16,7 @@ import AppKit
     world.fake(screens: [screen], floors: [floor], wins: wins)
     Buddy.speech = false
     var failures = 0
+    var hooks = 0
     for persona in [STICK, TWIG] {
         let b = Buddy(persona, world: world)
         b.respawn()
@@ -60,15 +61,21 @@ import AppKit
         print("  stood on: \(heights.sorted()), longest unbroken non-resting mode: \(maxSame.1) \(String(format: "%.1f", maxSame.0))s")
         print("  noticed \(noticed) of the \(awake) windows that opened beside him while he wasn't busy; got on top of \(onNew.count)")
         print("  moving \(busyFrames * 100 / frames)% of the time, physics running \(flyingFrames * 100 / frames)%, otherwise still")
+        print("  used the grappling hook \(b.grapples) times")
+        hooks += b.grapples
         if noticed * 10 < awake * 8 { print("  missed new windows"); failures += 1 }
         if maxSame.0 > 40 { print("  STUCK?"); failures += 1 }
         if (seen["climb"] ?? 0) == 0 { print("  never climbed"); failures += 1 }
         if heights.count < 3 { print("  hardly went anywhere"); failures += 1 }
     }
+    if hooks == 0 { print("  neither ever used the grappling hook"); failures += 1 }
     failures += maximised()
     failures += physics()
     failures += shaking()
     failures += catching()
+    failures += grappling()
+    failures += ballGames()
+    failures += quips()
     print(failures == 0 ? "ok" : "\(failures) problem(s)")
 }
 
@@ -473,5 +480,269 @@ import AppKit
             if strain > 0.5 { failures += 1; print("    STRETCHED TOO FAR") }
         }
     }
+    return failures
+}
+
+
+/// The grappling hook: thrown up to a window's top or bottom edge, then up the rope.
+@MainActor func grappling() -> Int {
+    print("grappling hook:")
+    let screen = CGRect(x: 0, y: 0, width: 1800, height: 1169), floor = CGRect(x: 0, y: 39, width: 1800, height: 1081)
+    let win = CGRect(x: 500, y: 700, width: 700, height: 300)       // top 420 px above the floor, bottom 120
+    let world = World()
+    Buddy.speech = false
+    let dt: CGFloat = 1 / 60, off = P(x: -5000, y: -5000)
+    var failures = 0
+    func ready(_ persona: Persona) -> Buddy {
+        world.fake(screens: [screen], floors: [floor], wins: [(40, win)])
+        let b = Buddy(persona, world: world)
+        b.drop(at: P(x: rnd(780, 1000), y: 1100))
+        for _ in 0..<600 { b.update(dt, mouse: off); b.plan = [.idle(100)]; if b.mode == .stand { break } }
+        for _ in 0..<20 { b.update(dt, mouse: off); b.plan = [.idle(100)] }
+        return b
+    }
+    for persona in [STICK, TWIG] {
+        for (name, kind, at) in [("top edge", 0, P(x: 900, y: 700)), ("bottom edge", 1, P(x: 900, y: 1000))] {
+            var made = 0, time: CGFloat = 0, swing: CGFloat = 0
+            let trials = 20
+            for _ in 0..<trials {
+                let b = ready(persona)
+                b.plan = [.grapple(40, at - P(x: win.minX, y: win.minY), kind)]
+                var t: CGFloat = 0, roped = false
+                while t < 40 {
+                    b.update(dt, mouse: off); t += dt
+                    if b.mode == .rope { roped = true; swing = max(swing, abs(b.ropeA)) }
+                    if !b.pos.x.isFinite { break }
+                    if roped && (kind == 0 ? (b.mode == .stand && abs(b.pos.y - win.minY) < 2) : b.mode == .hang) { made += 1; time += t; break }
+                }
+            }
+            print(String(format: "  %@ to a window's %@: got there %d/%d, in %.1f s on average, swinging up to %.0f°", persona.name, name, made, trials,
+                         time / CGFloat(max(made, 1)), swing * 180 / .pi))
+            if made < trials { failures += 1; print("    DIDN'T GET THERE") }
+        }
+        // the window goes while he's half way up, or is dragged about
+        var fell = 0, rode = 0
+        for k in 0..<20 {
+            let b = ready(persona)
+            b.plan = [.grapple(40, P(x: 400, y: 0), 0)]
+            var t: CGFloat = 0, w = win, done = false
+            while t < 60 {
+                b.update(dt, mouse: off); t += dt
+                if b.mode == .rope && b.ropeLen < 200 && !done {
+                    if k % 2 == 0 { world.fake(screens: [screen], floors: [floor], wins: []); done = true }
+                    else { w.origin.x += 60 * dt; world.span = 1.0 / 60; world.fake(screens: [screen], floors: [floor], wins: [(40, w)]) }
+                }
+                if k % 2 == 0, done, b.mode == .stand, b.pos.y > 1100 { fell += 1; break }
+                if k % 2 == 1, b.mode == .stand, abs(b.pos.y - win.minY) < 2 { rode += 1; break }
+                if b.mode == .stand || b.mode == .walk { if done || k % 2 == 1 { b.plan = [.idle(100)] } }
+            }
+        }
+        print("  \(persona.name): window closed under the hook, he came down and got up \(fell)/10; window dragged along, he still got to the top \(rode)/10")
+        if fell < 10 || rode < 10 { failures += 1; print("    LOST HIM") }
+    }
+    return failures
+}
+
+/// The ball: does it bounce and come to rest, go with its window, and do they play with it?
+@MainActor func ballGames() -> Int {
+    print("the ball:")
+    let screen = CGRect(x: 0, y: 0, width: 1800, height: 1169), floor = CGRect(x: 0, y: 39, width: 1800, height: 1081)
+    var win = CGRect(x: 500, y: 700, width: 700, height: 300)
+    let world = World()
+    world.fake(screens: [screen], floors: [floor], wins: [(40, win)])
+    Buddy.speech = false
+    let dt: CGFloat = 1 / 60, off = P(x: -5000, y: -5000)
+    var failures = 0
+    func bad(_ why: String) { failures += 1; print("    \(why)") }
+
+    // dropped from a height: a few bounces, then still
+    var ball = Ball(world: world, at: P(x: 250, y: 600))
+    ball.kick(P(x: 110, y: 0))
+    var bounces = 0, t: CGFloat = 0, was: CGFloat = 0
+    while !ball.asleep && t < 20 { ball.update(dt); t += dt; if was > 0 && ball.vel.y < 0 { bounces += 1 }; was = ball.vel.y }
+    print(String(format: "  dropped 500 px: %d bounces, at rest after %.1f s on the floor: %@", bounces, t, abs(ball.pos.y + Ball.r - 1120) < 0.5 ? "yes" : "NO"))
+    if !ball.asleep || bounces < 3 || abs(ball.pos.y + Ball.r - 1120) > 0.5 { bad("BAD BOUNCE") }
+
+    // on a window: it goes with the window, is thrown off by a jerk, and falls when the window closes
+    ball = Ball(world: world, at: P(x: 850, y: 600))
+    t = 0
+    while !ball.asleep && t < 20 { ball.update(dt); t += dt }
+    let onTop = abs(ball.pos.y + Ball.r - win.minY) < 0.5
+    let x0 = ball.pos.x
+    for _ in 0..<120 { win.origin.x += 100 * dt; world.span = 1.0 / 60; world.fake(screens: [screen], floors: [floor], wins: [(40, win)]); ball.update(dt) }
+    let rode = ball.asleep && abs(ball.pos.x - x0 - 200) < 1
+    win.origin.x -= 160; world.fake(screens: [screen], floors: [floor], wins: [(40, win)]); ball.update(dt)
+    let jolted = !ball.asleep
+    t = 0
+    while !ball.asleep && t < 20 { ball.update(dt); t += dt }
+    world.fake(screens: [screen], floors: [floor], wins: [])
+    t = 0
+    ball.update(dt)
+    while !ball.asleep && t < 20 { ball.update(dt); t += dt }
+    let down = ball.asleep && abs(ball.pos.y + Ball.r - 1120) < 0.5
+    print("  on a window: came to rest on top \(onTop ? "yes" : "NO"), went with it when dragged \(rode ? "yes" : "NO"), knocked loose by a jerk \(jolted ? "yes" : "NO"), fell to the floor when it closed \(down ? "yes" : "NO")")
+    if !(onTop && rode && jolted && down) { bad("BALL AND WINDOW") }
+
+    for persona in [STICK, TWIG] {
+        // ten minutes on the floor with the ball
+        world.fake(screens: [screen], floors: [floor], wins: [(40, CGRect(x: 500, y: 700, width: 700, height: 300))])
+        let b = Buddy(persona, world: world)
+        b.drop(at: P(x: 300, y: 1100))
+        ball = Ball(world: world, at: P(x: 420, y: 900))
+        world.ball = ball
+        var stuck: CGFloat = 0, worst: CGFloat = 0, awake = 0, frames = 0, lost = false
+        for _ in 0..<(60 * 60 * 10) {
+            ball.update(dt)
+            b.update(dt, mouse: off)
+            if ball.moving { b.meet(ball); awake += 1 }
+            frames += 1
+            if !ball.pos.x.isFinite || !screen.insetBy(dx: -5, dy: -5).contains(ball.pos) || !b.pos.x.isFinite { lost = true; break }
+            if b.mode == .kick { stuck += dt; worst = max(worst, stuck) } else { stuck = 0 }
+        }
+        print("  \(persona.name), ten minutes with it: \(b.kicks) kicks, \(b.headers) headers, knocked staggering \(b.knocks) times; the ball was moving \(awake * 100 / max(frames, 1))% of the time")
+        if lost { bad("LOST THE BALL OR HIM") }
+        if b.kicks == 0 { bad("NEVER KICKED IT") }
+        if worst > 1 { bad("STUCK KICKING") }
+
+        // thrown hard at him: it should bounce off and send him staggering; lobbed onto his head: he should head it
+        var knocked = 0, headed = 0, up = 0
+        for k in 0..<40 {
+            let c = Buddy(persona, world: world)
+            c.drop(at: P(x: 300, y: 1100))
+            for _ in 0..<600 { c.update(dt, mouse: off); c.plan = [.idle(100)]; if c.mode == .stand { break } }
+            for _ in 0..<20 { c.update(dt, mouse: off); c.plan = [.idle(100)] }
+            let lob = k % 2 == 1
+            ball = Ball(world: world, at: lob ? P(x: c.skel.head.x, y: c.skel.head.y - 120) : P(x: c.pos.x - 220, y: c.pos.y - 28))
+            world.ball = ball
+            ball.kick(lob ? P(x: 0, y: 50) : P(x: 900, y: -60))
+            var tt: CGFloat = 0
+            while tt < 12 {
+                ball.update(dt); c.update(dt, mouse: off); if ball.moving { c.meet(ball) }; tt += dt
+                if c.mode == .stand || c.mode == .walk { c.plan = [.idle(100)] }
+                if tt > 4 && c.mode == .stand { break }
+            }
+            if c.knocks > 0 && !lob { knocked += 1 }
+            if c.headers > 0 { headed += 1 }
+            if c.support != nil && ![.tumble, .stumble, .getUp, .air, .held].contains(c.mode) { up += 1 }
+        }
+        print("  \(persona.name): thrown hard at him, knocked staggering \(knocked)/20; lobbed onto his head, headed it \(headed)/20; on his feet again afterwards \(up)/40")
+        if knocked < 10 { bad("BALL GOES THROUGH HIM") }
+        if headed == 0 { bad("NEVER HEADS IT") }
+        if up < 40 { bad("DIDN'T GET UP") }
+    }
+    world.ball = nil
+    return failures
+}
+
+
+/// What they say: is every line sayable, do app names sort into the right kind, and over half an hour on a desktop
+/// of named windows do they talk about what's there, without repeating themselves or talking all the time?
+@MainActor func quips() -> Int {
+    print("quips:")
+    var failures = 0
+    func bad(_ why: String) { failures += 1; print("    \(why)") }
+
+    // the book
+    var total = 0, longest = ""
+    let known = ["app", "n", "n1", "wins", "apps", "top", "topn", "front", "time", "day", "part", "pct", "screens", "hours", "other", "throws"]
+    for (pool, voices) in Quips.book {
+        for (v, lines) in voices.enumerated() {
+            if lines.isEmpty { bad("NOTHING FOR \(v == 0 ? "Stick" : "Twig") IN '\(pool)'") }
+            total += lines.count
+            for l in lines {
+                if l.count > longest.count { longest = l }
+                var rest = l[...]
+                while let a = rest.firstIndex(of: "{") {
+                    guard let b = rest[a...].firstIndex(of: "}") else { bad("UNCLOSED { IN '\(l)'"); break }
+                    if !known.contains(String(rest[rest.index(after: a)..<b])) { bad("UNKNOWN PLACEHOLDER IN '\(l)'") }
+                    rest = rest[rest.index(after: b)...]
+                }
+            }
+        }
+    }
+    for (kind, _) in Quips.kinds where Quips.book["on " + kind] == nil { bad("NO LINES FOR \(kind) APPS") }
+    print("  \(total) lines in \(Quips.book.count) pools; the longest is \(longest.count) characters")
+    if longest.count > 66 { bad("TOO LONG FOR A BUBBLE: \(longest)") }
+
+    // app names
+    let apps: [(String, String, String?)] = [
+        ("Google Chrome", "browser", "Chrome"), ("Safari", "browser", "Safari"), ("Arc", "browser", "Arc"), ("Search", "any", "Search"), ("Monarch", "any", "Monarch"),
+        ("Code", "code", "VS Code"), ("Xcode", "code", "Xcode"), ("Cursor", "code", "Cursor"), ("iTerm2", "terminal", "iTerm"), ("Terminal", "terminal", "Terminal"),
+        ("Microsoft Teams", "call", "Teams"), ("zoom.us", "call", "Zoom"), ("Slack", "chat", "Slack"), ("Messages", "chat", "Messages"), ("Mail", "mail", "Mail"),
+        ("Microsoft Outlook", "mail", "Outlook"), ("Music", "music", "Music"), ("Spotify", "music", "Spotify"), ("TV", "video", "TV"), ("Finder", "files", "Finder"),
+        ("Claude", "ai", "Claude"), ("ChatGPT", "ai", "ChatGPT"), ("Adobe Photoshop 2025", "design", "Photoshop"), ("Figma", "design", "Figma"),
+        ("System Settings", "settings", "System Settings"), ("Activity Monitor", "monitor", "Activity Monitor"), ("Microsoft Excel", "sheets", "Excel"),
+        ("Numbers", "sheets", "Numbers"), ("Keynote", "slides", "Keynote"), ("Pages", "docs", "Pages"), ("Notes", "notes", "Notes"), ("Calendar", "calendar", "Calendar"),
+        ("Things", "tasks", "Things"), ("Linear", "tasks", "Linear"), ("Preview", "preview", "Preview"), ("1Password", "passwords", "1Password"),
+        ("Calculator", "calc", "Calculator"), ("Maps", "maps", "Maps"), ("Photos", "photos", "Photos"), ("GitHub Desktop", "git", "GitHub"),
+        ("Some Extremely Long Application Name Here", "any", nil), ("Mailchimp", "any", "Mailchimp"),
+    ]
+    var wrong = 0
+    for (name, kind, said) in apps where Quips.kind(of: name) != kind || Quips.tidy(name) != said {
+        wrong += 1
+        print("    \(name): sorted as \(Quips.kind(of: name)), called \(Quips.tidy(name) ?? "nothing"); wanted \(kind), \(said ?? "nothing")")
+    }
+    print("  \(apps.count - wrong)/\(apps.count) app names sorted and tidied as expected")
+    if wrong > 0 { bad("APP NAMES") }
+
+    // particular moments
+    var s = Scene()
+    s.app = "Chrome"; s.kind = "browser"; s.sameApp = 6; s.windows = 11; s.apps = 7; s.top = ("Chrome", 6); s.front = "Xcode"
+    s.hour = 23; s.weekday = 6; s.time = "11:40"; s.day = "Friday"; s.battery = (12, false); s.other = ("Twig", true); s.ball = true
+    s.thrown = 9; s.minutes = 200; s.height = 600; s.screens = 2; s.width = 900; s.screenWidth = 1800
+    Quips.recent = []
+    var seen = Set<String>()
+    for m in [Moment.idle, .on, .arrive, .hang, .opened, .closed, .moved, .wake, .spawn, .reply] {
+        for v in 0..<2 {
+            guard let l = Quips.line(m, s, voice: v) else { bad("NOTHING TO SAY FOR \(m) (\(v))"); continue }
+            if l.contains("{") || l.contains("}") { bad("UNFILLED: \(l)") }
+            if m == .idle || m == .opened || m == .hang { print("    \(m.rawValue), \(v == 0 ? "Stick" : "Twig"): \(l)") }
+        }
+    }
+    // late on a Friday with the battery nearly flat and eleven windows: does he mention any of that?
+    Quips.recent = []
+    for _ in 0..<60 { if let l = Quips.line(.idle, s, voice: 0) { seen.insert(l) } }
+    let aware = seen.filter { $0.contains("12%") || $0.contains("11:40") || $0.contains("Friday") || $0.contains("11 windows") || $0.contains("Chrome") || $0.contains("Twig") }
+    print("  late on a Friday, 12% battery, 11 windows: \(seen.count) different remarks in 60, \(aware.count) of them about exactly that")
+    if seen.count < 30 || aware.count < 10 { bad("NOT VERY OBSERVANT") }
+    // with no app and nothing special, there is still something to say
+    Quips.recent = []
+    if Quips.line(.idle, Scene(), voice: 1) == nil { bad("SPEECHLESS ON AN EMPTY DESKTOP") }
+    if Quips.line(.opened, Scene(), voice: 1) != nil { bad("NAMED AN APP HE CAN'T KNOW") }
+
+    // half an hour on a desktop of named windows
+    let screen = CGRect(x: 0, y: 0, width: 1800, height: 1169), floor = CGRect(x: 0, y: 39, width: 1800, height: 1081)
+    let wins: [(Int, CGRect)] = [(1, CGRect(x: 200, y: 600, width: 700, height: 400)), (2, CGRect(x: 700, y: 420, width: 700, height: 500)),
+                                 (3, CGRect(x: 1460, y: 700, width: 300, height: 420)), (4, CGRect(x: 60, y: 300, width: 420, height: 240))]
+    let names = [1: "Google Chrome", 2: "Xcode", 3: "Slack", 4: "Music"]
+    let dt: CGFloat = 1 / 60, off = P(x: -5000, y: -5000)
+    for persona in [STICK, TWIG] {
+        let world = World()
+        world.fake(screens: [screen], floors: [floor], wins: wins, names: names)
+        Buddy.speech = true
+        Quips.recent = []
+        let b = Buddy(persona, world: world)
+        b.drop(at: P(x: 400, y: 1100))
+        var talking = 0, frames = 0, overflow = 0
+        var lines: [String] = [], last = ""
+        for _ in 0..<(60 * 60 * 30) {
+            b.update(dt, mouse: off); frames += 1
+            if let t = b.bubble?.text, t != last { lines.append(t) }
+            last = b.bubble?.text ?? ""
+            if let bub = b.bubble { talking += 1; if bub.size.height > 80 { overflow += 1 } }
+        }
+        let named = lines.filter { l in ["Chrome", "Xcode", "Slack", "Music"].contains { l.contains($0) } }.count
+        var repeats = 0
+        for (i, l) in lines.enumerated() where lines[max(0, i - 12)..<i].contains(l) { repeats += 1 }
+        print("  \(persona.name), half an hour on Chrome, Xcode, Slack and Music: spoke \(lines.count) times (\(b.remarks) unprompted), \(Set(lines).count) different lines, \(named) naming an app; a bubble was up \(talking * 100 / frames)% of the time; repeated within 12 lines: \(repeats)")
+        for l in lines.prefix(6) { print("      \(l)") }
+        if lines.contains(where: { $0.contains("{") }) { bad("UNFILLED LINE") }
+        if b.remarks < 10 || b.remarks > 40 { bad("TALKS TOO LITTLE OR TOO MUCH") }
+        if named < 5 { bad("NEVER MENTIONS THE APPS") }
+        if repeats > 2 { bad("REPEATS HIMSELF") }
+        if talking * 100 / frames > 15 { bad("NEVER SHUTS UP") }
+        if overflow > 0 { bad("A BUBBLE TOO TALL") }
+    }
+    Buddy.speech = false
     return failures
 }
