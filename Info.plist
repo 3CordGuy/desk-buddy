@@ -10,6 +10,8 @@
     <string>com.stickman.deskbuddy</string>
     <key>CFBundleExecutable</key>
     <string>DeskBuddy</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

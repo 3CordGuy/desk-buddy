@@ -82,7 +82,8 @@ USING IT
 - It has no Dock icon: look for it in the menu bar. Pause and Quit are there.
 - Drag one to pick him up; click one to poke him.
 - "Drop a Ball" gives them a ball; you can pick it up and throw it too.
-- The version number is at the bottom of the menu.
+- "About Desk Buddy" at the bottom of the menu says which version this is,
+  what it needs and what it can see.
 - "Climb Inside Windows" lets them use toolbars and dividers inside windows.
   It needs macOS's Accessibility permission, which it asks for only if you
   choose that menu item. It is optional: without it they keep to window

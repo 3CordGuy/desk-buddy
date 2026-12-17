@@ -16,7 +16,7 @@ All of that comes from things any app may read without asking: which app a windo
 
 It is meant to sit quietly in the background. The loop runs at 60 frames a second only while the physics is running or you are dragging one, at 30 while they walk or climb, and at 12 or fewer when they are standing about, sitting or asleep; window positions are checked five times a second rather than thirty unless something has just moved. Each buddy is drawn in a small layer of his own that is redrawn only when he has visibly changed. They rest between doing things, and speak rarely unless you play with them. On the Mac it was written on, that comes to roughly 3–8% of one core while they are moving about.
 
-The menu bar icon (a climbing figure) turns each of them on or off, drops them by the pointer, drops a ball, turns speech bubbles off, pauses them, and quits.
+The first time it runs it shows a short welcome window saying what it is, what it needs and what it can see; **About Desk Buddy** in the menu opens it again. The menu bar icon (a climbing figure) turns each of them on or off, drops them by the pointer, drops a ball, turns speech bubbles off, pauses them, and quits.
 
 ## Build and run
 
@@ -47,6 +47,8 @@ The app is signed ad hoc, so macOS treats each rebuild as a new app and forgets 
 | `Sources/Buddy.swift` | One character: jumping and climbing, handing over to the ragdoll when carried, thrown or falling and deciding how he lands, riding a moving window, and `decide()`, which picks what to do next from what's reachable, weighted by personality and energy. |
 | `Sources/Ball.swift` | The ball: bouncing, rolling and going to sleep when it stops, so it costs nothing lying still. Also the little `Sprite` protocol that lets the overlay draw it the same way as a buddy. |
 | `Sources/Quips.swift` | **What they say about your desktop**: the lines, as plain text under headings (`= on browser`, `= idle lunch`, ...; `S` for Stick, `T` for Twig, `{app}` for the app's name), how an app's name is sorted into a kind, and how a line is chosen for the moment without repeating a recent one. |
+| `Sources/Welcome.swift` | The welcome window shown on first launch and from **About Desk Buddy** in the menu: what it is, what it needs, and exactly what it can see. |
+| `Tools/icon.swift`, `Tools/make-icon.sh` | The app icon, drawn in code. `./Tools/make-icon.sh` regenerates `Resources/AppIcon.icns`. |
 | `Sources/Persona.swift` | **Who they are**: speeds, how far they'll jump or drop, what they like doing, and everything they say. |
 | `Sources/Skeleton.swift` | The stick figure: two-bone reaching for arms and legs, and the drawing (same ink colours and rounded joints as the toybox, plus a pale outline so they show up on dark windows). |
 | `Sources/main.swift` | The see-through overlay (one per screen, above everything, click-through except right over a buddy) with a small layer per buddy, the loop and how fast it runs, the mouse and the menu bar menu. |

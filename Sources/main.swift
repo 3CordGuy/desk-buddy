@@ -125,6 +125,7 @@ final class Director: NSObject {
     var rate: Double = 0
     var lastRefresh: CFTimeInterval = 0, lastChange: CFTimeInterval = 0, lastScan: CFTimeInterval = 0, lastShot: CFTimeInterval = 0
     var lastMouse = P.zero, mouseMoved: CFTimeInterval = 0
+    var lastIdleCheck: CFTimeInterval = 0
     var drag: (b: Buddy, start: P, moved: Bool)?
     var ballDrag = false
     var hist: [(t: CFTimeInterval, p: P)] = []
@@ -146,6 +147,7 @@ final class Director: NSObject {
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         setRate(60)
+        if debugDir == nil { Welcome.showOnFirstLaunch() }
     }
 
     /// How often the loop runs. Full speed only while something is happening; a slow tick when they're
@@ -239,7 +241,10 @@ final class Director: NSObject {
             lastScan = now
             if scanner.log == nil, let dir = debugDir { scanner.log = URL(fileURLWithPath: dir).appendingPathComponent("scan.log") }
             scanner.tick(world: world, near: buddies.map(\.pos))
-            // how long since the mouse or keyboard was touched: a number of seconds, nothing about what was typed
+        }
+        // how long since the mouse or keyboard was touched: a number of seconds, nothing about what was typed
+        if now - lastIdleCheck > 2 {
+            lastIdleCheck = now
             world.userIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
         }
 
@@ -424,11 +429,9 @@ final class Director: NSObject {
         menu.addItem(withTitle: "Speech Bubbles", action: #selector(toggleSpeech(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Pause", action: #selector(togglePause(_:)), keyEquivalent: "p").target = self
         menu.addItem(.separator())
-        if let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-            let about = NSMenuItem(title: "Desk Buddy \(v)", action: nil, keyEquivalent: "")      // which build this is
-            about.isEnabled = false
-            menu.addItem(about)
-        }
+        // what it is, what it needs and what it can see; the title says which build this is
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        menu.addItem(withTitle: "About Desk Buddy" + (v.map { " \($0)" } ?? "") + "…", action: #selector(showWelcome), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quit Desk Buddy", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
         statusItem = item
@@ -444,6 +447,8 @@ final class Director: NSObject {
             add(persona, delay: 0)
         }
     }
+
+    @objc func showWelcome() { Welcome.show() }
 
     /// A ball for them to play with, dropped in at the pointer; or take it away again.
     @objc func toggleBall(_ sender: Any?) {
